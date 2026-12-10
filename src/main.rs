@@ -22,6 +22,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(target_os = "windows")]
+struct KeepAliveView;
+
+#[cfg(target_os = "windows")]
+impl gpui::Render for KeepAliveView {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div()
+    }
+}
+
 struct AppRuntime {
     config: Arc<Mutex<AppConfig>>,
     engine: TimerEngine,
@@ -29,6 +43,8 @@ struct AppRuntime {
     pre_break_snapshot: Arc<Mutex<PreBreakSnapshot>>,
     overlay_snapshot: Arc<Mutex<OverlaySnapshot>>,
     allow_overlay_close: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    _keep_alive_window: Option<WindowHandle<KeepAliveView>>,
     pre_break_window: Option<WindowHandle<PreBreakView>>,
     overlay_windows: Vec<WindowHandle<OverlayView>>,
     settings_window: Option<WindowHandle<SettingsView>>,
@@ -55,6 +71,8 @@ impl AppRuntime {
             pre_break_snapshot: Arc::new(Mutex::new(PreBreakSnapshot::default())),
             overlay_snapshot: Arc::new(Mutex::new(OverlaySnapshot::default())),
             allow_overlay_close: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "windows")]
+            _keep_alive_window: None,
             pre_break_window: None,
             overlay_windows: Vec::new(),
             settings_window: None,
@@ -63,6 +81,48 @@ impl AppRuntime {
             pending_preview: Arc::new(Mutex::new(None)),
             last_display_count: 0,
             tick_counter: 0,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ensure_keep_alive_window(&mut self, cx: &mut App) {
+        if self._keep_alive_window.is_some() {
+            return;
+        }
+        // GPUI 在 Windows 上会在最后一个窗口销毁时自动调用 PostQuitMessage(0) 退出应用。
+        // 保持一个隐藏的 1x1 保活窗口，确保关闭设置页/悬浮窗/休息遮罩后应用继续常驻托盘。
+        let origin = cx
+            .primary_display()
+            .map(|d| d.bounds().origin)
+            .unwrap_or(Point {
+                x: px(0.0),
+                y: px(0.0),
+            });
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: Size {
+                    width: px(1.0),
+                    height: px(1.0),
+                },
+            })),
+            titlebar: None,
+            focus: false,
+            show: false,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+
+        if let Ok(handle) = cx.open_window(options, |window, cx| {
+            platform::configure_keep_alive_window(window);
+            window.on_window_should_close(cx, |_, _| false);
+            cx.new(|_| KeepAliveView)
+        }) {
+            self._keep_alive_window = Some(handle);
         }
     }
 
@@ -498,6 +558,8 @@ fn main() {
         cx.set_menus(vec![]);
 
         let runtime = Rc::new(RefCell::new(AppRuntime::new()));
+        #[cfg(target_os = "windows")]
+        runtime.borrow_mut().ensure_keep_alive_window(cx);
 
         let runtime_loop = runtime.clone();
         cx.spawn(async move |cx| {

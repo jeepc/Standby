@@ -11,6 +11,12 @@ pub fn init_accessory_mode() {
     macos::init_accessory_mode();
 }
 
+/// 将 Windows 后台保活窗口配置为完全隐藏、不进任务栏、不抢焦点、鼠标穿透
+#[cfg(target_os = "windows")]
+pub fn configure_keep_alive_window(window: &Window) {
+    windows::configure_keep_alive_window(window);
+}
+
 /// 将预倒计时窗口配置为：鼠标穿透、不抢焦点、跨所有桌面悬浮置顶、透明无阴影
 pub fn configure_pre_break_window(window: &Window) {
     #[cfg(target_os = "macos")]
