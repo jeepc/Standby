@@ -1,8 +1,10 @@
 use gpui::Window;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use windows_sys::Win32::Foundation::HWND;
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -14,12 +16,70 @@ use windows_sys::Win32::System::Shutdown::LockWorkStation;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_TOPMOST, SW_HIDE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
-    WS_VISIBLE,
+    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, GetWindowLongPtrW,
+    HWND_TOPMOST, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WM_NCCALCSIZE, WM_NCDESTROY, WNDPROC, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MAXIMIZEBOX,
+    WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
+
+fn overlay_wndprocs() -> &'static Mutex<HashMap<isize, isize>> {
+    static MAP: OnceLock<Mutex<HashMap<isize, isize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe extern "system" fn overlay_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // GPUI 对非全屏无标题栏窗口会在 WM_NCCALCSIZE 中扣除左右和底部的 frame_thickness
+    // （以及 Win11 顶部 1~2px），导致遮罩窗口左、右、下边缘出现一圈空隙。
+    // 在 wparam != 0 时直接返回 0，使客户区严格等于窗口矩形（铺满整块屏幕）。
+    if msg == WM_NCCALCSIZE && wparam != 0 {
+        return 0;
+    }
+
+    let orig = if msg == WM_NCDESTROY {
+        overlay_wndprocs()
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&(hwnd as isize)))
+    } else {
+        overlay_wndprocs()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(hwnd as isize)).copied())
+    };
+
+    if let Some(orig_proc) = orig.filter(|&p| p != 0) {
+        let proc_fn: WNDPROC = unsafe { std::mem::transmute(orig_proc) };
+        unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+fn install_overlay_wndproc(hwnd: HWND) {
+    let Ok(mut map) = overlay_wndprocs().lock() else {
+        return;
+    };
+    if map.contains_key(&(hwnd as isize)) {
+        return;
+    }
+    let prev = unsafe {
+        SetWindowLongPtrW(
+            hwnd,
+            GWLP_WNDPROC,
+            overlay_wndproc as *const () as isize,
+        )
+    };
+    if prev != 0 {
+        map.insert(hwnd as isize, prev);
+    }
+}
 
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const RUN_VALUE_NAME: &str = "Standby";
@@ -83,10 +143,13 @@ pub fn configure_overlay_window(window: &Window) {
     let Some(hwnd) = hwnd_from_gpui(window) else {
         return;
     };
+    install_overlay_wndproc(hwnd);
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let borderless =
-            (style & !((WS_CAPTION | WS_THICKFRAME) as isize)) | ((WS_POPUP | WS_VISIBLE) as isize);
+        let borderless = (style
+            & !((WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU)
+                as isize))
+            | ((WS_POPUP | WS_VISIBLE) as isize);
         SetWindowLongPtrW(hwnd, GWL_STYLE, borderless);
 
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);

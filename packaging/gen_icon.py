@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成极简暗色圆环应用图标（支持直接输出 PNG 或 macOS 标准 ICNS），零第三方依赖。"""
+"""生成极简暗色圆环应用图标（支持直接输出 PNG、Windows ICO 或 macOS 标准 ICNS），零第三方依赖。"""
 import math
 import struct
 import sys
@@ -100,10 +100,45 @@ def write_icns(path: str) -> None:
         f.write(body)
 
 
+def write_ico(path: str) -> None:
+    sizes = [16, 24, 32, 48, 64, 128, 256]
+    images = [(s, encode_png(s, s, render_icon(s))) for s in sizes]
+
+    header = struct.pack("<HHH", 0, 1, len(images))
+    dir_entries = bytearray()
+    payload = bytearray()
+    offset = 6 + 16 * len(images)
+
+    for s, png_bytes in images:
+        dim = 0 if s >= 256 else s
+        dir_entries.extend(
+            struct.pack(
+                "<BBBBHHII",
+                dim,
+                dim,
+                0,
+                0,
+                1,
+                32,
+                len(png_bytes),
+                offset,
+            )
+        )
+        payload.extend(png_bytes)
+        offset += len(png_bytes)
+
+    with open(path, "wb") as f:
+        f.write(header)
+        f.write(dir_entries)
+        f.write(payload)
+
+
 if __name__ == "__main__":
     out_path = sys.argv[1] if len(sys.argv) > 1 else "AppIcon.icns"
     if out_path.endswith(".icns"):
         write_icns(out_path)
+    elif out_path.endswith(".ico"):
+        write_ico(out_path)
     else:
         size = int(sys.argv[2]) if len(sys.argv) > 2 else 512
         with open(out_path, "wb") as f:
